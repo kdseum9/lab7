@@ -52,6 +52,12 @@ jobs:
           git diff --no-renames --no-color --no-ext-diff --no-textconv \
             "$BASE_SHA...$HEAD_SHA" -- ':(glob)src/**/*.java' "${excluded[@]}" > diff.txt
 
+      - name: Set up Java syntax analysis
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Run AI review
         id: ai_review
         env:
@@ -119,7 +125,9 @@ jobs:
           name: evaluation-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             review-result.json
+            review-partial.json
             review.md
             diff.txt
             evaluation-*.json
+            evaluation-*.jsonl
           if-no-files-found: warn
