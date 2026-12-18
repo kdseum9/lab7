@@ -17,7 +17,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
 
       - name: Setup Node.js
@@ -29,8 +29,10 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git fetch origin "refs/pull/${PR_NUMBER}/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
 
           excluded=(
             ':(exclude,glob)**/*.lock'
@@ -43,19 +45,22 @@ jobs:
             fi
           done < <(
             git diff --no-renames --numstat \
-              "$BASE_SHA...FETCH_HEAD" -- . "${excluded[@]}" |
+              "$BASE_SHA...$HEAD_SHA" -- ':(glob)src/**/*.java' "${excluded[@]}" |
             awk -F '\t' '$1 == "-" && $2 == "-" {print $3}'
           )
 
           git diff --no-renames --no-color --no-ext-diff --no-textconv \
-            "$BASE_SHA...FETCH_HEAD" -- . "${excluded[@]}" > diff.txt
+            "$BASE_SHA...$HEAD_SHA" -- ':(glob)src/**/*.java' "${excluded[@]}" > diff.txt
 
       - name: Run AI review
+        id: ai_review
         env:
+          REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: node review.js diff.txt > review.md
 
       - name: Post PR review and inline comments
+        if: success() || (failure() && steps.ai_review.outcome == 'failure')
         uses: actions/github-script@v7
         with:
           script: |
@@ -94,3 +99,27 @@ jobs:
               core.warning(`Не удалось добавить inline-комментарии: ${error.message}`);
               core.warning('Общий комментарий со строками уже опубликован выше.');
             }
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Evaluate test PR
+        if: github.event.pull_request.number == 10 && hashFiles('review-result.json') != ''
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          python evaluate_review.py --out "evaluation-${{ github.run_id }}-${{ github.run_attempt }}.json"
+
+      - name: Save evaluation evidence
+        if: always() && github.event.pull_request.number == 10
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            review-result.json
+            review.md
+            diff.txt
+            evaluation-*.json
+          if-no-files-found: warn
