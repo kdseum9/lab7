@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Semantic evaluation of review-result.json; stdlib only. Never pass truth to reviewer."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -193,6 +194,86 @@ def calculate(review, verdict):
             'assessments': rows}
 
 
+def request_batch(model, key, context, comments):
+    # The opaque reference is part of each record. An omitted item cannot shift
+    # every later verdict onto a different comment.
+    instructions = RULES.split('ФОРМАТ ОТВЕТА')[0] + """
+Пачки оцениваются независимо, поэтому каждое совпадение помечай match.
+Дубли сведёт программа. Для каждого входного ref верни одну строку.
+Отвечай только JSON вида {"assessments":[{"ref":"идентификатор из входа",
+"category":"match","ground_truth_ids":["ID из эталона"],"reason":"Обоснование по коду"}]}.
+Для match нужен непустой список ID. Для остальных категорий список пуст.
+Не перенумеровывай ref. Не объединяй похожие замечания.
+Учитывай, что для DataBaseManager в эталоне указаны строки фрагмента.
+"""
+    payload = dict(context, comments=comments)
+    body = {'model':model, 'temperature':0, 'max_tokens':4000, 'messages':[
+        {'role':'system','content':instructions},
+        {'role':'user','content':json.dumps(payload,ensure_ascii=False)}]}
+    req = urllib.request.Request('https://openrouter.ai/api/v1/chat/completions',
+        data=json.dumps(body).encode(), headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+    with urllib.request.urlopen(req,timeout=180) as response:
+        answer=json.load(response)
+    choice=answer['choices'][0]
+    if choice.get('finish_reason') not in ('stop',None):
+        raise ValueError('Judge response incomplete')
+    raw=choice['message']['content'].strip()
+    if raw.startswith('```'):
+        raw=raw.split('\n',1)[1].rsplit('```',1)[0]
+    return json.loads(raw)
+
+
+def assess_batches(comments, ask, save, size=5):
+    refs = {f'c{i:03d}-'+hashlib.sha256(json.dumps(c,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:8]:i
+            for i,c in enumerate(comments)}
+    received={}
+    def collect(keys):
+        try:
+            response=ask([{'ref':k, 'comment':comments[refs[k]]} for k in keys])
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+            response={'invalid_response':type(error).__name__}
+        save(keys,response)
+        rows=response.get('assessments') if isinstance(response,dict) else None
+        if not isinstance(rows,list): return
+        by_ref={k:[] for k in keys}
+        for row in rows:
+            if isinstance(row,dict) and isinstance(row.get('ref'),str) and row['ref'] in by_ref:
+                by_ref[row['ref']].append(row)
+        for k,options in by_ref.items():
+            if len(options)!=1: continue
+            row=options[0]
+            category=row.get('category')
+            ids=row.get('ground_truth_ids')
+            reason=row.get('reason')
+            if category not in ('match','duplicate','false_positive','valid_extra','uncertain'): continue
+            if not isinstance(ids,list) or not all(isinstance(x,str) and x in IDS for x in ids): continue
+            if len(set(ids))!=len(ids) or bool(ids)!=(category in ('match','duplicate')): continue
+            if not isinstance(reason,str) or not reason.strip(): continue
+            received[k]={'comment_index':refs[k], 'category':category,
+                         'ground_truth_ids':ids, 'reason':reason}
+    for i in range(0,len(refs),size):
+        group=list(refs)[i:i+size]
+        collect(group)
+        missing=[k for k in group if k not in received]
+        if missing: collect(missing)
+    missing=[i for k,i in refs.items() if k not in received]
+    if missing:
+        raise ValueError('No metrics: missing comment_index after retry: '+str(missing))
+    rows=[received[k] for k in refs]
+    # Consolidate only identical ground truth IDs, never count a missing
+    # assessment as clean. Promote no orphan duplicate to a true positive.
+    found=set()
+    for row in rows:
+        if row['category']!='match': continue
+        ids=row['ground_truth_ids']
+        if set(ids)<=found:
+            row['category']='duplicate'
+        else:
+            row['ground_truth_ids']=[x for x in ids if x not in found]
+            found.update(ids)
+    return {'assessments':rows}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--review', default='review-result.json')
@@ -210,28 +291,21 @@ def main():
         raise ValueError('Review must contain comments array')
     if a.verdict:
         verdict = json.loads(read_text(a.verdict))
+        if 'review_sha256' in verdict and verdict['review_sha256'] != hashlib.sha256(Path(a.review).read_bytes()).hexdigest():
+            raise ValueError('Saved verdict belongs to a different review')
     elif not review['comments']:
         verdict = {'assessments': []}
     else:
         key = os.environ.get('OPENROUTER_API_KEY')
         if not key:
             raise ValueError('Set OPENROUTER_API_KEY (same secret as reviewer)')
-        payload = {'ground_truth': read_text(a.truth), 'diff': read_text(a.diff, allow_invalid=True),
-                   'comments': review['comments']}
-        body = {'model': a.model, 'temperature': 0, 'max_tokens': 12000,
-                'messages': [{'role': 'system', 'content': RULES},
-                             {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]}
-        request = urllib.request.Request('https://openrouter.ai/api/v1/chat/completions',
-            data=json.dumps(body).encode(), headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
-        with urllib.request.urlopen(request, timeout=300) as response:
-            answer = json.load(response)
-        choice = answer['choices'][0]
-        if choice.get('finish_reason') == 'length':
-            raise ValueError('Judge response truncated')
-        raw = choice['message']['content'].strip()
-        if raw.startswith('```'):
-            raw = raw.split('\n', 1)[1].rsplit('```', 1)[0]
-        verdict = json.loads(raw)
+        context={'ground_truth':read_text(a.truth),'diff':read_text(a.diff,allow_invalid=True),
+                 'instructions':read_text('.github/review-instructions.md')}
+        trace=Path(str(out)+'.batches.jsonl')
+        with trace.open('x',encoding='utf-8') as log:
+            def save(refs,response):
+                print(json.dumps({'requested':refs,'response':response},ensure_ascii=False),file=log,flush=True)
+            verdict=assess_batches(review['comments'],lambda batch:request_batch(a.model,key,context,batch),save)
     # Save raw verdict even if schema validation fails, for debugging and audit.
     Path(str(out) + '.judge.json').write_text(json.dumps(verdict, ensure_ascii=False, indent=2), encoding='utf-8')
     result = calculate(review, verdict)
